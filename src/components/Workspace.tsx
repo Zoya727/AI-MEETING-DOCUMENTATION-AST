@@ -27,6 +27,12 @@ import {
   storeSavedMeetings,
   TPL,
 } from "../utils/meetingEngine";
+import {
+  ALL_SUPPORTED_ACCEPT,
+  isDocumentFile,
+  parseApiResponse,
+  uploadMediaAndProcess,
+} from "../utils/api";
 import { CallRecorder } from "./CallRecorder";
 
 interface WorkspaceProps {
@@ -81,6 +87,7 @@ export const Workspace: React.FC<WorkspaceProps> = ({
   const [dragOver, setDragOver] = useState(false);
   const [liveRecording, setLiveRecording] = useState<LiveRecordingInfo | null>(null);
   const [recordedDisclosure, setRecordedDisclosure] = useState<string>("");
+  const [procElapsed, setProcElapsed] = useState(0);
 
   const notesRef = useRef<HTMLTextAreaElement | null>(null);
   const chatBoxRef = useRef<HTMLDivElement | null>(null);
@@ -128,8 +135,8 @@ export const Workspace: React.FC<WorkspaceProps> = ({
             model: targetModel,
           }),
         });
-        const data = await res.json();
-        if (!res.ok) {
+        const data = await parseApiResponse<{ minutes?: MeetingMinutes; error?: string }>(res);
+        if (!res.ok || !data.minutes) {
           throw new Error(data.error || `Request failed (HTTP ${res.status}).`);
         }
         onChangeCur(data.minutes);
@@ -202,16 +209,20 @@ export const Workspace: React.FC<WorkspaceProps> = ({
           model: geminiModel,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
+      const data = await parseApiResponse<{
+        transcript?: string;
+        minutes?: MeetingMinutes;
+        error?: string;
+      }>(res);
+      if (!res.ok || !data.minutes) {
         throw new Error(data.error || `Processing failed (HTTP ${res.status}).`);
       }
 
       window.clearTimeout(stepTimer1);
       window.clearTimeout(stepTimer2);
 
-      onChangeNotes(data.transcript);
-      onChangeCur(data.minutes);
+      onChangeNotes(data.transcript || "");
+      onChangeCur(data.minutes || null);
       setRightView("src");
       setHighlightIdx(-1);
       setWorkflowStage("done");
@@ -237,6 +248,11 @@ export const Workspace: React.FC<WorkspaceProps> = ({
   }, []);
 
   const handleAttachVideoFile = async (file: File) => {
+    if (file.size === 0) {
+      setWorkflowStage("error");
+      onStatus("Selected video/audio file is empty (0 bytes).");
+      return;
+    }
     if (file.size > 250 * 1024 * 1024) {
       setWorkflowStage("error");
       onStatus("Video/audio file exceeds the 250 MB limit.");
@@ -244,61 +260,84 @@ export const Workspace: React.FC<WorkspaceProps> = ({
     }
 
     onChangeMode("ai");
+    onChangeCur(null);
+    onChangeNotes("");
     setAttachedFileName(file.name);
+    if (!callTitle.trim()) {
+      setCallTitle(file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " "));
+    }
     setReviewed(false);
+    setHighlightIdx(-1);
+    setProcElapsed(0);
     setAiBusy(true);
     setWorkflowStage("uploading");
-    onStatus(`Uploading "${file.name}" for automated ${TPL[tpl].label} summary...`);
+    const isDoc = isDocumentFile(file);
+    onStatus(
+      `Uploading "${file.name}" for automated ${TPL[tpl].label} documentation...`
+    );
+
+    window.setTimeout(() => {
+      document.getElementById("out")?.scrollIntoView({
+        behavior: "smooth",
+        block: "nearest",
+      });
+    }, 50);
+
+    const elapsedTimer = window.setInterval(() => {
+      setProcElapsed((prev) => prev + 1);
+    }, 1000);
 
     const stepTimer1 = window.setTimeout(() => {
       setWorkflowStage((prev) => (prev === "uploading" ? "transcribing" : prev));
-      onStatus(`Gemini AI is transcribing speakers from "${file.name}"...`);
-    }, 1800);
+      onStatus(
+        isDoc
+          ? `Gemini AI is extracting content from "${file.name}"...`
+          : `Gemini AI is transcribing speech & visuals from "${file.name}"...`
+      );
+    }, 1200);
 
     const stepTimer2 = window.setTimeout(() => {
       setWorkflowStage((prev) =>
         prev === "transcribing" || prev === "uploading" ? "summarizing" : prev
       );
       onStatus(
-        `Generating automated ${TPL[tpl].label} summary with ${geminiModel}...`
+        `Generating automated ${TPL[tpl].label} documentation with ${geminiModel}...`
       );
-    }, 6000);
+    }, 3500);
 
     try {
-      const formData = new FormData();
-      formData.append("media", file);
-      formData.append("template", tpl);
-      formData.append("platform", platform);
-      formData.append("meetingLink", meetingLink.trim());
-      formData.append("callTitle", callTitle.trim());
-      formData.append("model", geminiModel);
+      const data = await uploadMediaAndProcess(
+        file,
+        file.name,
+        {
+          template: tpl,
+          platform,
+          meetingLink: meetingLink.trim(),
+          callTitle:
+            callTitle.trim() || file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " "),
+          model: geminiModel,
+        },
+        (msg) => onStatus(msg)
+      );
 
-      const res = await fetch("/api/gemini/process-video", {
-        method: "POST",
-        body: formData,
-      });
-
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || `Processing failed (HTTP ${res.status}).`);
-      }
-
+      window.clearInterval(elapsedTimer);
       window.clearTimeout(stepTimer1);
       window.clearTimeout(stepTimer2);
 
-      onChangeNotes(data.transcript);
-      onChangeCur(data.minutes);
+      onChangeNotes(data.transcript || "");
+      onChangeCur(data.minutes || null);
       setRightView("src");
       setHighlightIdx(-1);
       setWorkflowStage("done");
       onStatus(
-        `Automated ${TPL[tpl].label} summary ready from "${file.name}". Review against source lines before exporting.`
+        `Automated ${TPL[tpl].label} documentation ready from "${file.name}". Review against source lines before exporting.`
       );
     } catch (err) {
+      window.clearInterval(elapsedTimer);
       window.clearTimeout(stepTimer1);
       window.clearTimeout(stepTimer2);
       const msg =
-        err instanceof Error ? err.message : "Could not process Zoom/Meet video.";
+        err instanceof Error ? err.message : "Could not process attached video.";
       setWorkflowStage("error");
       onStatus(`Workflow error: ${msg}`);
     } finally {
@@ -325,7 +364,7 @@ export const Workspace: React.FC<WorkspaceProps> = ({
       void generateMinutes(notes, nextTpl, mode);
     } else {
       onStatus(
-        `Automated workflow set to ${TPL[nextTpl].label}. Attach your Zoom or Google Meet video to generate minutes.`
+        `Automated workflow set to ${TPL[nextTpl].label}. Attach your Zoom, Meet or WhatsApp video to generate documentation.`
       );
     }
   };
@@ -334,6 +373,31 @@ export const Workspace: React.FC<WorkspaceProps> = ({
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
+    if (
+      file.type.startsWith("video/") ||
+      file.type.startsWith("audio/") ||
+      isDocumentFile(file) ||
+      /\.(mp4|mov|webm|mkv|avi|3gp|3gpp|m4v|mpeg|mpg|m4a|mp3|wav|ogg|opus|aac|flac)$/i.test(
+        file.name
+      )
+    ) {
+      if (/\.(txt|md|vtt|srt)$/i.test(file.name)) {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const cleaned = String(reader.result || "")
+            .replace(/^WEBVTT.*$|^\d+\s*$|^.*-->.*$/gm, "")
+            .replace(/\n{2,}/g, "\n")
+            .trim();
+          onChangeNotes(cleaned);
+          setRightView("src");
+          void generateMinutes(cleaned, tpl, mode);
+        };
+        reader.readAsText(file);
+        return;
+      }
+      void handleAttachVideoFile(file);
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
       const cleaned = String(reader.result || "")
@@ -484,14 +548,14 @@ export const Workspace: React.FC<WorkspaceProps> = ({
             model: geminiModel,
           }),
         });
-        const data = await res.json();
+        const data = await parseApiResponse<{ answer?: string; error?: string }>(res);
         if (!res.ok) {
           throw new Error(data.error || `Request failed (HTTP ${res.status}).`);
         }
         onAddChatMessage({
           id: `${Date.now()}-b`,
           role: "b",
-          text: data.answer,
+          text: data.answer || "No response returned.",
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Unknown error";
@@ -544,6 +608,7 @@ export const Workspace: React.FC<WorkspaceProps> = ({
 
   const handleCanvasDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
+    e.stopPropagation();
     setDragOver(false);
     const file = e.dataTransfer.files?.[0];
     if (file) {
@@ -604,7 +669,19 @@ export const Workspace: React.FC<WorkspaceProps> = ({
           Right: colour-coded source transcript and Ask AI.
         </p>
 
-        <div className="ws">
+        <div
+          className="ws"
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragOver(true);
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+              setDragOver(false);
+            }
+          }}
+          onDrop={handleCanvasDrop}
+        >
           {/* Left Pane */}
           <aside className="pane" aria-label="Meetings">
             <button
@@ -617,11 +694,11 @@ export const Workspace: React.FC<WorkspaceProps> = ({
             </button>
 
             <label className="btn g btn-block mt-10">
-              Import transcript
+              Import doc / transcript
               <input
                 type="file"
                 id="imp"
-                accept=".txt,.md,.vtt,.srt"
+                accept={ALL_SUPPORTED_ACCEPT}
                 hidden
                 onChange={handleImportTranscript}
               />
@@ -871,6 +948,21 @@ export const Workspace: React.FC<WorkspaceProps> = ({
                 </div>
               )}
 
+              {isProcessing && (
+                <div className="canvas-processing-banner" role="status" aria-live="polite">
+                  <strong>
+                    AUTOMATED GEMINI AI WORKFLOW RUNNING ({procElapsed}s)
+                  </strong>
+                  <span>{statusMsg || `Processing "${attachedFileName}"...`}</span>
+                </div>
+              )}
+
+              {workflowStage === "error" && statusMsg && !isProcessing && (
+                <p className="warn" role="alert">
+                  {statusMsg}
+                </p>
+              )}
+
               {!cur ? (
                 <>
                   <h3 className="ct">
@@ -902,35 +994,28 @@ export const Workspace: React.FC<WorkspaceProps> = ({
                     </span>
                   </div>
 
-                  <div
-                    className={`dropzone${dragOver ? " drag-over" : ""}`}
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      setDragOver(true);
-                    }}
-                    onDragLeave={() => setDragOver(false)}
-                    onDrop={handleCanvasDrop}
-                  >
+                  <div className={`dropzone${dragOver ? " drag-over" : ""}`}>
                     <h4>
                       {isProcessing
-                        ? "Generating automated Gemini AI summary..."
-                        : "Attach your Zoom or Google Meet video"}
+                        ? "Generating automated KaryaSync AI summary..."
+                        : "Attach your video or document"}
                     </h4>
                     <p>
-                      Drop an .mp4, .webm, .mov, .mkv or audio file here, or
-                      paste a video URL. Gemini AI will transcribe the speakers
-                      and automatically generate your{" "}
+                      Drop a video (.mp4, .webm, .mov, .mkv, .3gp), audio, PDF,
+                      Word (.doc/.docx), PowerPoint (.pptx), Excel (.xlsx), or
+                      .txt file here. KaryaSync&apos;s Gemini AI workflow
+                      automatically extracts content and generates your{" "}
                       <strong>{TPL[tpl].label}</strong> summary, decisions,
                       action items and open questions.
                     </p>
                     <div className="row">
                       <label className="btn btn-sm">
                         {isProcessing
-                          ? "Processing video..."
-                          : "Choose Zoom / Meet video"}
+                          ? "Processing file..."
+                          : "Choose video or doc"}
                         <input
                           type="file"
-                          accept="video/*,.mp4,.webm,.mov,.mkv,.avi,audio/*,.mp3,.wav,.m4a,.ogg"
+                          accept={ALL_SUPPORTED_ACCEPT}
                           hidden
                           disabled={isProcessing}
                           onChange={handleCanvasVideoInput}
@@ -961,11 +1046,11 @@ export const Workspace: React.FC<WorkspaceProps> = ({
                   <div className="wf-steps" aria-label="Automated workflow stages">
                     <div className={stepClass(1)}>
                       <b>1. Attach</b>
-                      Zoom / Meet video or URL
+                      Video, PDF, DOC, PPTX, XLSX, TXT
                     </div>
                     <div className={stepClass(2)}>
-                      <b>2. Transcribe</b>
-                      Gemini AI speaker transcript
+                      <b>2. Extract</b>
+                      Gemini AI transcript &amp; points
                     </div>
                     <div className={stepClass(3)}>
                       <b>3. Summarize</b>
@@ -1219,8 +1304,9 @@ export const Workspace: React.FC<WorkspaceProps> = ({
               <div id="srcv">
                 {!noteLines.length ? (
                   <p className="note">
-                    No transcript or notes yet. Attach a Zoom/Google Meet video
-                    or choose Edit notes to paste text.
+                    No transcript or notes yet. Attach a Zoom, Google Meet, or
+                    WhatsApp video, record live, or choose Edit notes to paste
+                    text.
                   </p>
                 ) : (
                   noteLines.map((line, i) => (

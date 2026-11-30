@@ -1,11 +1,16 @@
 import "dotenv/config";
 import express, { type Request, type Response } from "express";
 import fs from "fs";
+import http from "http";
 import multer from "multer";
 import os from "os";
 import path from "path";
 import { fileURLToPath } from "url";
 import { createPartFromUri, GoogleGenAI, Type } from "@google/genai";
+import mammoth from "mammoth";
+import * as XLSX from "xlsx";
+import JSZip from "jszip";
+import WordExtractor from "word-extractor";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -67,12 +72,239 @@ function inferMediaMimeType(originalName: string, providedMime: string): string 
     ".mkv": "video/x-matroska",
     ".avi": "video/x-msvideo",
     ".m4v": "video/mp4",
+    ".3gp": "video/3gpp",
+    ".3gpp": "video/3gpp",
+    ".mpeg": "video/mpeg",
+    ".mpg": "video/mpeg",
     ".mp3": "audio/mpeg",
     ".wav": "audio/wav",
     ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
     ".ogg": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".flac": "audio/flac",
+    ".pdf": "application/pdf",
   };
   return map[ext] || "video/mp4";
+}
+
+type DocumentKind = "pdf" | "docx" | "doc" | "pptx" | "ppt" | "spreadsheet" | "text" | null;
+
+function inferDocumentKind(originalName: string, providedMime: string): DocumentKind {
+  const ext = path.extname(originalName || "").toLowerCase();
+  const mime = (providedMime || "").split(";")[0].trim().toLowerCase();
+
+  if (ext === ".pdf" || mime === "application/pdf") return "pdf";
+  if (
+    ext === ".docx" ||
+    mime === "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+  ) {
+    return "docx";
+  }
+  if (ext === ".doc" || mime === "application/msword") return "doc";
+  if (
+    ext === ".pptx" ||
+    mime === "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+  ) {
+    return "pptx";
+  }
+  if (ext === ".ppt" || mime === "application/vnd.ms-powerpoint") return "ppt";
+  if (
+    ext === ".xlsx" ||
+    ext === ".xls" ||
+    ext === ".csv" ||
+    mime.includes("spreadsheetml") ||
+    mime === "application/vnd.ms-excel" ||
+    mime === "text/csv"
+  ) {
+    return "spreadsheet";
+  }
+  if (
+    ext === ".txt" ||
+    ext === ".md" ||
+    ext === ".vtt" ||
+    ext === ".srt" ||
+    ext === ".rtf" ||
+    mime.startsWith("text/")
+  ) {
+    return "text";
+  }
+  return null;
+}
+
+function decodeXmlEntities(xmlText: string): string {
+  return xmlText
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_m, n) => String.fromCharCode(Number(n)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, h) => String.fromCharCode(parseInt(h, 16)));
+}
+
+async function extractTextFromZipXmlSlides(buf: Buffer): Promise<string> {
+  const zip = await JSZip.loadAsync(buf);
+  const slideFiles = Object.keys(zip.files)
+    .filter((name) => /^ppt\/slides\/slide\d+\.xml$/i.test(name))
+    .sort((a, b) => {
+      const na = parseInt(a.match(/slide(\d+)\.xml/i)?.[1] || "0", 10);
+      const nb = parseInt(b.match(/slide(\d+)\.xml/i)?.[1] || "0", 10);
+      return na - nb;
+    });
+
+  const sections: string[] = [];
+  for (const slidePath of slideFiles) {
+    const slideNum = slidePath.match(/slide(\d+)\.xml/i)?.[1] || "?";
+    const xml = await zip.files[slidePath].async("string");
+    const paragraphs = xml.split(/<\/a:p>/i);
+    const lines: string[] = [];
+    for (const p of paragraphs) {
+      const runs = Array.from(p.matchAll(/<a:t[^>]*>([\s\S]*?)<\/a:t>/gi)).map((m) =>
+        decodeXmlEntities(m[1])
+      );
+      const joined = runs.join("").replace(/\s+/g, " ").trim();
+      if (joined) lines.push(joined);
+    }
+
+    const notePath = `ppt/notesSlides/notesSlide${slideNum}.xml`;
+    let notesText = "";
+    if (zip.files[notePath]) {
+      const noteXml = await zip.files[notePath].async("string");
+      const noteRuns = Array.from(noteXml.matchAll(/<a:t[^>]*>([\s\S]*?)<\/a:t>/gi)).map((m) =>
+        decodeXmlEntities(m[1])
+      );
+      notesText = noteRuns.join(" ").replace(/\s+/g, " ").trim();
+    }
+
+    if (lines.length || notesText) {
+      sections.push(
+        `Slide ${slideNum}: ${lines.join(" · ")}${notesText ? ` (Notes: ${notesText})` : ""}`
+      );
+    }
+  }
+  return sections.join("\n").trim();
+}
+
+async function extractTextFromDocumentFile(
+  localPath: string,
+  originalName: string,
+  kind: Exclude<DocumentKind, "pdf" | null>
+): Promise<string> {
+  if (kind === "docx") {
+    const result = await mammoth.extractRawText({ path: localPath });
+    const txt = (result.value || "").replace(/\r\n/g, "\n").replace(/\n{2,}/g, "\n").trim();
+    if (txt) return txt;
+    // Fallback XML extraction
+    const buf = await fs.promises.readFile(localPath);
+    const zip = await JSZip.loadAsync(buf);
+    const docXml = await zip.files["word/document.xml"]?.async("string");
+    if (docXml) {
+      const runs = Array.from(docXml.matchAll(/<w:t[^>]*>([\s\S]*?)<\/w:t>/gi)).map((m) =>
+        decodeXmlEntities(m[1])
+      );
+      return runs.join(" ").replace(/\s+/g, " ").trim();
+    }
+    return "";
+  }
+
+  if (kind === "doc") {
+    try {
+      const extractor = new WordExtractor();
+      const doc = await extractor.extract(localPath);
+      const combined = [doc.getHeaders(), doc.getBody(), doc.getFootnotes(), doc.getEndnotes()]
+        .filter(Boolean)
+        .join("\n")
+        .replace(/\r\n/g, "\n")
+        .replace(/\n{2,}/g, "\n")
+        .trim();
+      if (combined) return combined;
+    } catch {
+      // Fallback if .doc is actually OOXML, RTF, HTML, or plain text
+    }
+    try {
+      const res = await mammoth.extractRawText({ path: localPath });
+      if (res.value?.trim()) return res.value.trim();
+    } catch {
+      // Ignore and try plain/HTML text fallback
+    }
+    const raw = await fs.promises.readFile(localPath, "utf8");
+    return raw
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\{\\[^{}]*\}/g, " ")
+      .replace(/\\[a-z]+\d*\s?/gi, " ")
+      .replace(/[^\x20-\x7E\n\r\t\u00A0-\uFFFF]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  if (kind === "pptx" || kind === "ppt") {
+    const buf = await fs.promises.readFile(localPath);
+    try {
+      const slideText = await extractTextFromZipXmlSlides(buf);
+      if (slideText) return slideText;
+    } catch {
+      // If legacy binary .ppt, try word-extractor / readable strings fallback
+    }
+    if (kind === "ppt") {
+      try {
+        const extractor = new WordExtractor();
+        const doc = await extractor.extract(localPath);
+        const body = doc.getBody()?.trim();
+        if (body) return body;
+      } catch {
+        // Ignore
+      }
+      throw new Error(
+        `Could not read legacy binary PowerPoint "${originalName}". Please save or export it as .pptx or .pdf and attach again.`
+      );
+    }
+    return "";
+  }
+
+  if (kind === "spreadsheet") {
+    const xlsxLib = (XLSX as unknown as { default?: typeof XLSX }).default ?? XLSX;
+    const buf = await fs.promises.readFile(localPath);
+    const wb = xlsxLib.read(buf, { type: "buffer", cellDates: true });
+    const lines: string[] = [];
+    for (const sheetName of wb.SheetNames) {
+      const sheet = wb.Sheets[sheetName];
+      if (!sheet) continue;
+      const rows = xlsxLib.utils.sheet_to_json<unknown[]>(sheet, {
+        header: 1,
+        defval: "",
+        blankrows: false,
+      });
+      rows.forEach((row, idx) => {
+        const cells = (Array.isArray(row) ? row : [])
+          .map((c) => String(c ?? "").replace(/\s+/g, " ").trim())
+          .filter(Boolean);
+        if (cells.length) {
+          lines.push(`[${sheetName} · Row ${idx + 1}] ${cells.join(" | ")}`);
+        }
+      });
+    }
+    return lines.join("\n").trim();
+  }
+
+  // Plain text / Markdown / VTT / SRT / RTF
+  const rawText = await fs.promises.readFile(localPath, "utf8");
+  const ext = path.extname(originalName || "").toLowerCase();
+  if (ext === ".vtt" || ext === ".srt") {
+    return rawText
+      .replace(/^WEBVTT.*$|^\d+\s*$|^.*-->.*$/gm, "")
+      .replace(/\n{2,}/g, "\n")
+      .trim();
+  }
+  if (ext === ".rtf") {
+    return rawText
+      .replace(/\{\\[^{}]*\}/g, " ")
+      .replace(/\\[a-z]+\d*\s?/gi, " ")
+      .replace(/[{}]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+  return rawText.replace(/\r\n/g, "\n").replace(/\n{2,}/g, "\n").trim();
 }
 
 function getGeminiClient(): GoogleGenAI {
@@ -109,11 +341,16 @@ function isTransientHighDemand(err: unknown): boolean {
   return /503|UNAVAILABLE|high demand|overloaded|try again later/i.test(msg);
 }
 
+function isQuotaExceeded(err: unknown): boolean {
+  const msg = extractReadableErrorMessage(err);
+  return /RESOURCE_EXHAUSTED|Quota exceeded|rate.?limit|429/i.test(msg);
+}
+
 async function generateContentWithRetry(
   ai: GoogleGenAI,
   params: Parameters<GoogleGenAI["models"]["generateContent"]>[0]
 ) {
-  const delays = [1200, 2500];
+  const delays = [1000, 2200];
   let lastErr: unknown;
 
   for (let attempt = 0; attempt <= delays.length; attempt++) {
@@ -121,47 +358,53 @@ async function generateContentWithRetry(
       return await ai.models.generateContent(params);
     } catch (err) {
       lastErr = err;
-      if (!isTransientHighDemand(err) || attempt === delays.length) {
+      if (isQuotaExceeded(err) || !isTransientHighDemand(err) || attempt === delays.length) {
         break;
       }
       await new Promise((r) => setTimeout(r, delays[attempt]));
     }
   }
 
-  // Fallback to gemini-3.1-flash-lite if primary model is temporarily experiencing 503 high demand
+  // Fallback to gemini-3.1-flash-lite if primary model hits 503 high demand or 429 quota limit
   if (
-    isTransientHighDemand(lastErr) &&
-    params.model !== "gemini-3.1-flash-lite" &&
-    params.model !== "gemini-3.5-transcribe"
+    (isTransientHighDemand(lastErr) || isQuotaExceeded(lastErr)) &&
+    params.model !== "gemini-3.1-flash-lite"
   ) {
-    return await ai.models.generateContent({
-      ...params,
-      model: "gemini-3.1-flash-lite",
-    });
+    try {
+      return await ai.models.generateContent({
+        ...params,
+        model: "gemini-3.1-flash-lite",
+      });
+    } catch (fallbackErr) {
+      lastErr = fallbackErr;
+    }
   }
 
   throw lastErr;
 }
 
+// Note: Avoid returning 403, 502, 503, or 504 from Express JSON routes because
+// the nginx reverse proxy intercepts those status codes and replaces the JSON body
+// with an HTML warmup/forbidden page (HTTP 200).
 function formatGeminiError(err: unknown): { status: number; message: string } {
   const msg = extractReadableErrorMessage(err);
   if (/API_KEY_INVALID|PERMISSION_DENIED|401|403/i.test(msg)) {
     return {
-      status: 403,
+      status: 401,
       message:
         "Gemini API key was rejected or missing. Please verify GEMINI_API_KEY in Settings > Secrets.",
     };
   }
-  if (/RESOURCE_EXHAUSTED|429/i.test(msg)) {
+  if (/RESOURCE_EXHAUSTED|Quota exceeded|rate.?limit|429/i.test(msg)) {
     return {
       status: 429,
       message:
         "Gemini API quota limit reached. Please wait a moment and try again, or check your billing quota in Settings > Secrets.",
     };
   }
-  if (/503|UNAVAILABLE|high demand/i.test(msg)) {
+  if (/503|UNAVAILABLE|high demand|overloaded/i.test(msg)) {
     return {
-      status: 503,
+      status: 429,
       message: `Gemini model is temporarily busy (${msg}). Please try again in a moment.`,
     };
   }
@@ -172,6 +415,26 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
     };
   }
   return { status: 500, message: msg || "Unexpected error calling Gemini API." };
+}
+
+function parseModelJson<T = Record<string, unknown>>(rawInput: string | undefined): T {
+  const cleaned = (rawInput ?? "")
+    .replace(/```json\s*/gi, "")
+    .replace(/```/g, "")
+    .trim();
+  if (!cleaned) {
+    throw new Error("Gemini returned an empty response.");
+  }
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    const start = cleaned.indexOf("{");
+    const end = cleaned.lastIndexOf("}");
+    if (start >= 0 && end > start) {
+      return JSON.parse(cleaned.slice(start, end + 1)) as T;
+    }
+    throw new Error("Gemini returned a malformed JSON payload. Please retry.");
+  }
 }
 
 const MINUTES_SCHEMA = {
@@ -278,12 +541,13 @@ async function generateMinutesWithGemini(
     },
   });
 
-  const rawText = (response.text ?? "").replace(/```json|```/g, "").trim();
-  if (!rawText) {
-    throw new Error("Gemini returned an empty response when structuring minutes.");
-  }
-
-  const parsed = JSON.parse(rawText);
+  const parsed = parseModelJson<{
+    title?: string;
+    summary?: string[];
+    decisions?: unknown[];
+    actions?: unknown[];
+    questions?: unknown[];
+  }>(response.text);
   return {
     title:
       typeof parsed.title === "string" && parsed.title.trim()
@@ -297,7 +561,7 @@ async function generateMinutesWithGemini(
 }
 
 async function waitForGeminiFileActive(ai: GoogleGenAI, fileName: string) {
-  const maxAttempts = 60; // Up to ~2 minutes
+  const maxAttempts = 80;
   for (let i = 0; i < maxAttempts; i++) {
     const fileInfo = await ai.files.get({ name: fileName });
     if (fileInfo.state === "ACTIVE") {
@@ -308,9 +572,100 @@ async function waitForGeminiFileActive(ai: GoogleGenAI, fileName: string) {
         fileInfo.error?.message || "Gemini failed to process the uploaded video file."
       );
     }
-    await new Promise((r) => setTimeout(r, 2000));
+    const delayMs = i < 5 ? 600 : 1200;
+    await new Promise((r) => setTimeout(r, delayMs));
   }
   throw new Error("Timed out waiting for Gemini to process the uploaded video.");
+}
+
+const VIDEO_DOCUMENTATION_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    transcriptLines: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description:
+        "Clean line-by-line transcript of spoken dialogue (e.g., 'Present: Name 1, Name 2.', 'Riya: I will send the slides by Friday.') and key visible on-screen text/actions.",
+    },
+    minutes: MINUTES_SCHEMA,
+  },
+  required: ["transcriptLines", "minutes"],
+};
+
+async function extractDocumentationFromMediaPart(
+  ai: GoogleGenAI,
+  mediaPart: Record<string, unknown>,
+  options: {
+    template: TemplateId;
+    platformLabel: string;
+    model: string;
+    titleHint: string;
+    sourceLabel?: string;
+    recordedParticipants?: string;
+  }
+) {
+  const tpl = TEMPLATE_GUIDANCE[options.template] || TEMPLATE_GUIDANCE.general;
+  const prompt = [
+    `Analyze this ${options.platformLabel} (${tpl.label}) video/audio and produce complete meeting documentation in a single JSON response.`,
+    options.sourceLabel ? `Recorded source: "${options.sourceLabel}".` : "",
+    options.recordedParticipants
+      ? `Participants/people recorded: "${options.recordedParticipants}".`
+      : "",
+    "1) In transcriptLines: transcribe all spoken dialogue accurately line by line with speaker labels (identify names if spoken or visible on screen, otherwise Speaker 1, Speaker 2). If names are known, start with 'Present: Name 1, Name 2.'. Also capture decisive visual outcomes, shared slides, or on-screen text if relevant.",
+    `2) In minutes: ${tpl.instructions}`,
+    "Use ONLY facts present in the video/audio; never invent names, dates, or decisions.",
+    'For every decision, action, and open question, set "source" to the exact verbatim line from transcriptLines it came from.',
+    'If an action owner or deadline is missing, write "Not specified".',
+    options.titleHint ? `Use "${options.titleHint}" as the basis for minutes.title if no explicit title is spoken.` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const response = await generateContentWithRetry(ai, {
+    model: options.model,
+    contents: {
+      parts: [mediaPart as never, { text: prompt }],
+    },
+    config: {
+      responseMimeType: "application/json",
+      responseSchema: VIDEO_DOCUMENTATION_SCHEMA,
+    },
+  });
+
+  const parsed = parseModelJson<{
+    transcriptLines?: unknown[];
+    minutes?: {
+      title?: string;
+      summary?: unknown[];
+      decisions?: unknown[];
+      actions?: unknown[];
+      questions?: unknown[];
+    };
+  }>(response.text);
+  const min = parsed.minutes || {};
+  const lines: string[] = Array.isArray(parsed.transcriptLines)
+    ? parsed.transcriptLines.map((l: unknown) => String(l || "").trim()).filter(Boolean)
+    : [];
+  const summaryArr: string[] = Array.isArray(min.summary)
+    ? min.summary.map((s: unknown) => String(s || "").trim()).filter(Boolean)
+    : [];
+  const transcript =
+    lines.join("\n").trim() ||
+    summaryArr.map((s) => `Visual summary: ${s}`).join("\n").trim();
+
+  return {
+    transcript,
+    minutes: {
+      title:
+        typeof min.title === "string" && min.title.trim()
+          ? min.title.trim()
+          : options.titleHint || `${tpl.label} minutes`,
+      summary: summaryArr,
+      decisions: Array.isArray(min.decisions) ? min.decisions : [],
+      actions: Array.isArray(min.actions) ? min.actions : [],
+      questions: Array.isArray(min.questions) ? min.questions : [],
+    },
+  };
 }
 
 async function startServer() {
@@ -375,118 +730,262 @@ async function startServer() {
     }
   });
 
-  // Upload a Zoom / Google Meet video or audio file via multipart/form-data
-  app.post(
-    "/api/gemini/process-video",
-    upload.single("media"),
-    async (req: Request, res: Response) => {
-      const localPath = req.file?.path;
-      let geminiFileName: string | undefined;
-
-      try {
-        if (!req.file || !localPath) {
-          res.status(400).json({ error: "Please attach a Zoom or Google Meet video/audio file." });
+  const uploadSingleMedia = (fieldName: string) => {
+    const mw = upload.single(fieldName);
+    return (req: Request, res: Response, next: express.NextFunction) => {
+      mw(req, res, (err: unknown) => {
+        if (err) {
+          const msg = err instanceof Error ? err.message : "File upload error.";
+          res.status(400).json({ error: msg });
           return;
         }
+        next();
+      });
+    };
+  };
 
-        const template = String(req.body?.template || "general");
-        const platform = String(req.body?.platform || "zoom");
-        const callTitle = String(req.body?.callTitle || "").trim();
-        const meetingLink = String(req.body?.meetingLink || "").trim();
-        const recordedParticipants = String(req.body?.recordedParticipants || "").trim();
-        const sourceLabel = String(req.body?.sourceLabel || "").trim();
-        const model = String(req.body?.model || "gemini-4-hydrogen");
+  async function extractDocumentationFromDocumentText(
+    ai: GoogleGenAI,
+    rawDocText: string,
+    options: {
+      template: TemplateId;
+      docTypeLabel: string;
+      model: string;
+      titleHint: string;
+    }
+  ) {
+    const tpl = TEMPLATE_GUIDANCE[options.template] || TEMPLATE_GUIDANCE.general;
+    const clippedText = rawDocText.slice(0, 120_000);
+    const prompt = [
+      `Analyze this attached ${options.docTypeLabel} document (${tpl.label}) and produce complete structured documentation in a single JSON response.`,
+      "1) In transcriptLines: break the document's factual content into clean, concise line-by-line source statements (preserving page/slide/sheet prefixes when present, one point per line) so each decision, action, or open question can cite an exact line.",
+      `2) In minutes: ${tpl.instructions}`,
+      "Use ONLY facts present in the document; never invent names, dates, figures, or decisions.",
+      'For every decision, action, and open question, set "source" to the exact verbatim line from transcriptLines it came from.',
+      'If an action owner or deadline is missing, write "Not specified".',
+      options.titleHint ? `Use "${options.titleHint}" as the basis for minutes.title if no explicit title is present.` : "",
+      "\nDocument content:\n",
+      clippedText,
+    ]
+      .filter(Boolean)
+      .join(" ");
 
-        const tplId = (template in TEMPLATE_GUIDANCE ? template : "general") as TemplateId;
-        const tpl = TEMPLATE_GUIDANCE[tplId];
-        const mimeType = inferMediaMimeType(req.file.originalname, req.file.mimetype);
-        const isAudioOnly = mimeType.startsWith("audio/");
-        const selectedModel = ALLOWED_TEXT_MODELS.has(model)
-          ? model
-          : "gemini-4-hydrogen";
+    const response = await generateContentWithRetry(ai, {
+      model: options.model,
+      contents: prompt,
+      config: {
+        responseMimeType: "application/json",
+        responseSchema: VIDEO_DOCUMENTATION_SCHEMA,
+      },
+    });
 
-        const ai = getGeminiClient();
+    const parsed = parseModelJson<{
+      transcriptLines?: unknown[];
+      minutes?: {
+        title?: string;
+        summary?: unknown[];
+        decisions?: unknown[];
+        actions?: unknown[];
+        questions?: unknown[];
+      };
+    }>(response.text);
+    const min = parsed.minutes || {};
+    const lines: string[] = Array.isArray(parsed.transcriptLines)
+      ? parsed.transcriptLines.map((l: unknown) => String(l || "").trim()).filter(Boolean)
+      : [];
+    const summaryArr: string[] = Array.isArray(min.summary)
+      ? min.summary.map((s: unknown) => String(s || "").trim()).filter(Boolean)
+      : [];
+    const transcript =
+      lines.join("\n").trim() ||
+      clippedText
+        .split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .slice(0, 120)
+        .join("\n");
 
-        const uploaded = await ai.files.upload({
-          file: localPath,
-          config: { mimeType },
-        });
-        geminiFileName = uploaded.name;
+    return {
+      transcript,
+      minutes: {
+        title:
+          typeof min.title === "string" && min.title.trim()
+            ? min.title.trim()
+            : options.titleHint || `${tpl.label} summary`,
+        summary: summaryArr,
+        decisions: Array.isArray(min.decisions) ? min.decisions : [],
+        actions: Array.isArray(min.actions) ? min.actions : [],
+        questions: Array.isArray(min.questions) ? min.questions : [],
+      },
+    };
+  }
 
-        const activeFile = uploaded.name
-          ? await waitForGeminiFileActive(ai, uploaded.name)
-          : uploaded;
+  async function processLocalMediaFile(
+    localPath: string,
+    originalName: string,
+    providedMime: string,
+    body: Record<string, unknown>
+  ) {
+    let geminiFileName: string | undefined;
+    try {
+      const template = String(body?.template || "general");
+      const platform = String(body?.platform || "zoom");
+      const callTitle = String(body?.callTitle || "").trim();
+      const meetingLink = String(body?.meetingLink || "").trim();
+      const recordedParticipants = String(body?.recordedParticipants || "").trim();
+      const sourceLabel = String(body?.sourceLabel || "").trim();
+      const model = String(body?.model || "gemini-4-hydrogen");
 
-        if (!activeFile.uri || !activeFile.mimeType) {
-          throw new Error("Uploaded media file did not return a valid Gemini URI.");
+      const tplId = (template in TEMPLATE_GUIDANCE ? template : "general") as TemplateId;
+      const tpl = TEMPLATE_GUIDANCE[tplId];
+      const selectedModel = ALLOWED_TEXT_MODELS.has(model)
+        ? model
+        : "gemini-4-hydrogen";
+
+      const baseName = path.parse(originalName || "").name;
+      const docKind = inferDocumentKind(originalName, providedMime);
+      const ai = getGeminiClient();
+
+      // Handle Office/Text/Spreadsheet documents (.doc, .docx, .pptx, .xlsx, .xls, .csv, .txt)
+      if (docKind && docKind !== "pdf") {
+        const extractedText = await extractTextFromDocumentFile(localPath, originalName, docKind);
+        if (!extractedText) {
+          return {
+            status: 422,
+            payload: {
+              error: `No readable text was found in "${originalName}".`,
+            },
+          };
         }
+        const docTypeLabel =
+          docKind === "docx" || docKind === "doc"
+            ? "Word document"
+            : docKind === "pptx" || docKind === "ppt"
+            ? "PowerPoint presentation"
+            : docKind === "spreadsheet"
+            ? "Excel / spreadsheet"
+            : "text document";
 
-        const platformLabel =
-          platform === "zoom"
-            ? "Zoom meeting"
-            : platform === "meet"
-            ? "Google Meet call"
-            : platform === "website"
-            ? "Website / browser tab session"
-            : "Recorded meeting";
-
-        const transcribePrompt = [
-          `Transcribe this ${platformLabel} (${tpl.label}) video/audio recording accurately.`,
-          sourceLabel ? `Recorded tab/source: "${sourceLabel}".` : "",
-          recordedParticipants
-            ? `Participants/people being recorded: "${recordedParticipants}".`
-            : "",
-          "Identify speakers by name if spoken or visible on-screen (e.g., Zoom/Meet participant tiles or website captions), otherwise use Speaker 1, Speaker 2, etc.",
-          "If participant names are audible or visible, start with a single line: 'Present: Name 1, Name 2.'",
-          "Format the transcript cleanly one speaker turn or complete sentence per line (e.g., 'Riya: I will send the slides by Friday.').",
-          "Also capture any decisive visual outcomes shown on shared slides/website/screen if clearly relevant to decisions or action items.",
-          "Return ONLY the clean line-by-line transcript text with no markdown fences or extra commentary.",
-        ]
-          .filter(Boolean)
-          .join(" ");
-
-        // Use gemini-3.5-transcribe for pure audio if small/audio, or selected multimodal Gemini model for video
-        const transcribeModel = isAudioOnly ? "gemini-3.5-transcribe" : selectedModel;
-
-        const transcribeResponse = await generateContentWithRetry(ai, {
-          model: transcribeModel,
-          contents: {
-            parts: [
-              createPartFromUri(activeFile.uri, activeFile.mimeType),
-              { text: transcribePrompt },
-            ],
-          },
-        });
-
-        const transcript = (transcribeResponse.text ?? "").trim();
-        if (!transcript) {
-          res.status(422).json({
-            error:
-              "No speech or meeting dialogue could be extracted from the attached video/audio.",
-          });
-          return;
-        }
-
-        const baseName = path.parse(req.file.originalname || "").name;
         const titleHint =
           callTitle ||
-          (baseName && !/^recording/i.test(baseName)
-            ? baseName.replace(/[_-]+/g, " ")
-            : `${platformLabel} — ${tpl.label}`);
+          (baseName ? baseName.replace(/[_-]+/g, " ") : `${docTypeLabel} — ${tpl.label}`);
 
-        const minutes = await generateMinutesWithGemini(
-          transcript,
-          tplId,
-          selectedModel,
-          titleHint
-        );
-
-        res.json({
-          transcript,
-          minutes,
-          meetingLink,
-          fileName: req.file.originalname,
+        const result = await extractDocumentationFromDocumentText(ai, extractedText, {
+          template: tplId,
+          docTypeLabel,
+          model: selectedModel,
+          titleHint,
         });
+
+        return {
+          status: 200,
+          payload: {
+            transcript: result.transcript,
+            minutes: result.minutes,
+            meetingLink,
+            fileName: originalName,
+          },
+        };
+      }
+
+      const mimeType =
+        docKind === "pdf"
+          ? "application/pdf"
+          : inferMediaMimeType(originalName, providedMime);
+
+      const uploaded = await ai.files.upload({
+        file: localPath,
+        config: { mimeType },
+      });
+      geminiFileName = uploaded.name;
+
+      const activeFile = uploaded.name
+        ? await waitForGeminiFileActive(ai, uploaded.name)
+        : uploaded;
+
+      if (!activeFile.uri || !activeFile.mimeType) {
+        throw new Error("Uploaded file did not return a valid Gemini URI.");
+      }
+
+      const platformLabel =
+        docKind === "pdf"
+          ? "PDF document"
+          : platform === "zoom"
+          ? "Zoom meeting"
+          : platform === "meet"
+          ? "Google Meet call"
+          : platform === "website"
+          ? "Website / browser tab session"
+          : "Recorded video / meeting";
+
+      const titleHint =
+        callTitle ||
+        (baseName && !/^recording/i.test(baseName)
+          ? baseName.replace(/[_-]+/g, " ")
+          : `${platformLabel} — ${tpl.label}`);
+
+      const result = await extractDocumentationFromMediaPart(
+        ai,
+        createPartFromUri(activeFile.uri, activeFile.mimeType) as unknown as Record<string, unknown>,
+        {
+          template: tplId,
+          platformLabel,
+          model: selectedModel,
+          titleHint,
+          sourceLabel,
+          recordedParticipants,
+        }
+      );
+
+      if (!result.transcript) {
+        return {
+          status: 422,
+          payload: {
+            error:
+              "No speech or readable content could be extracted from the attached file.",
+          },
+        };
+      }
+
+      return {
+        status: 200,
+        payload: {
+          transcript: result.transcript,
+          minutes: result.minutes,
+          meetingLink,
+          fileName: originalName,
+        },
+      };
+    } finally {
+      if (geminiFileName) {
+        try {
+          const ai = getGeminiClient();
+          await ai.files.delete({ name: geminiFileName });
+        } catch {
+          // Ignore cleanup failure
+        }
+      }
+    }
+  }
+
+  // Upload a Zoom / Google Meet / WhatsApp video or audio file via multipart/form-data
+  app.post(
+    "/api/gemini/process-video",
+    uploadSingleMedia("media"),
+    async (req: Request, res: Response) => {
+      const localPath = req.file?.path;
+      try {
+        if (!req.file || !localPath) {
+          res.status(400).json({ error: "Please attach a Zoom, Meet, or WhatsApp video/audio file." });
+          return;
+        }
+        const out = await processLocalMediaFile(
+          localPath,
+          req.file.originalname,
+          req.file.mimetype,
+          (req.body ?? {}) as Record<string, unknown>
+        );
+        res.status(out.status).json(out.payload);
       } catch (err) {
         const { status, message } = formatGeminiError(err);
         res.status(status).json({ error: message });
@@ -494,17 +993,85 @@ async function startServer() {
         if (localPath && fs.existsSync(localPath)) {
           fs.unlink(localPath, () => undefined);
         }
-        if (geminiFileName) {
-          try {
-            const ai = getGeminiClient();
-            await ai.files.delete({ name: geminiFileName });
-          } catch {
-            // Ignore cleanup failure
-          }
-        }
       }
     }
   );
+
+  // Chunked upload endpoints for larger videos (>20 MB) to stay safely under reverse-proxy body limits
+  app.post(
+    "/api/gemini/upload-chunk",
+    uploadSingleMedia("chunk"),
+    (req: Request, res: Response) => {
+      const chunkPath = req.file?.path;
+      try {
+        const uploadId = String(req.body?.uploadId || "").replace(/[^a-zA-Z0-9_-]/g, "");
+        const chunkIndex = Number(req.body?.chunkIndex);
+        if (!uploadId || !Number.isInteger(chunkIndex) || chunkIndex < 0 || !chunkPath) {
+          res.status(400).json({ error: "Invalid video upload chunk." });
+          return;
+        }
+        const chunkDir = path.join(uploadDir, `chunks-${uploadId}`);
+        fs.mkdirSync(chunkDir, { recursive: true });
+        fs.renameSync(chunkPath, path.join(chunkDir, `${String(chunkIndex).padStart(6, "0")}.part`));
+        res.json({ ok: true });
+      } catch (err) {
+        if (chunkPath && fs.existsSync(chunkPath)) {
+          fs.unlink(chunkPath, () => undefined);
+        }
+        res.status(500).json({
+          error: err instanceof Error ? err.message : "Could not save video chunk.",
+        });
+      }
+    }
+  );
+
+  app.post("/api/gemini/process-video-chunks", async (req: Request, res: Response) => {
+    const uploadId = String(req.body?.uploadId || "").replace(/[^a-zA-Z0-9_-]/g, "");
+    const totalChunks = Number(req.body?.totalChunks);
+    const fileName = String(req.body?.fileName || "video.mp4");
+    const mimeType = String(req.body?.mimeType || "video/mp4");
+    const chunkDir = path.join(uploadDir, `chunks-${uploadId}`);
+    const assembledPath = path.join(uploadDir, `assembled-${uploadId}-${Date.now()}`);
+
+    try {
+      if (!uploadId || !Number.isInteger(totalChunks) || totalChunks <= 0 || !fs.existsSync(chunkDir)) {
+        res.status(400).json({ error: "Missing uploaded video chunks." });
+        return;
+      }
+
+      const fh = await fs.promises.open(assembledPath, "w");
+      try {
+        for (let i = 0; i < totalChunks; i++) {
+          const partPath = path.join(chunkDir, `${String(i).padStart(6, "0")}.part`);
+          if (!fs.existsSync(partPath)) {
+            throw new Error(`Missing chunk ${i + 1} of ${totalChunks}.`);
+          }
+          const chunkBuf = await fs.promises.readFile(partPath);
+          await fh.write(chunkBuf);
+        }
+      } finally {
+        await fh.close();
+      }
+
+      const out = await processLocalMediaFile(
+        assembledPath,
+        fileName,
+        mimeType,
+        (req.body ?? {}) as Record<string, unknown>
+      );
+      res.status(out.status).json(out.payload);
+    } catch (err) {
+      const { status, message } = formatGeminiError(err);
+      res.status(status).json({ error: message });
+    } finally {
+      if (fs.existsSync(assembledPath)) {
+        fs.unlink(assembledPath, () => undefined);
+      }
+      if (uploadId && fs.existsSync(chunkDir)) {
+        fs.rm(chunkDir, { recursive: true, force: true }, () => undefined);
+      }
+    }
+  });
 
   // Process a YouTube or direct video URL (e.g., yesterday's Zoom call link)
   app.post("/api/gemini/process-video-url", async (req: Request, res: Response) => {
@@ -567,21 +1134,11 @@ async function startServer() {
         }
       }
 
-      const transcribePrompt = [
-        `Transcribe this ${platformLabel} (${tpl.label}) video accurately.`,
-        "Identify speakers by name if spoken or visible on-screen (e.g., Zoom/Meet participant tiles), otherwise use Speaker 1, Speaker 2, etc.",
-        "If participant names are audible or visible, start with a single line: 'Present: Name 1, Name 2.'",
-        "Format the transcript cleanly one speaker turn or complete sentence per line (e.g., 'Riya: I will send the slides by Friday.').",
-        "Also capture any decisive visual outcomes shown on shared slides/screen if clearly relevant to decisions or action items.",
-        "Return ONLY the clean line-by-line transcript text with no markdown fences or extra commentary.",
-      ].join(" ");
-
       let videoPart;
       if (ytId) {
         const canonicalYoutubeUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(ytId)}`;
         videoPart = { fileData: { fileUri: canonicalYoutubeUrl } };
       } else {
-        // Direct media URL download + Gemini Files API upload
         const dlRes = await fetch(rawUrl);
         if (!dlRes.ok) {
           throw new Error(`Could not fetch video URL (HTTP ${dlRes.status}).`);
@@ -607,15 +1164,23 @@ async function startServer() {
         videoPart = createPartFromUri(activeFile.uri, activeFile.mimeType);
       }
 
-      const transcribeResponse = await generateContentWithRetry(ai, {
-        model: selectedModel,
-        contents: {
-          parts: [videoPart, { text: transcribePrompt }],
-        },
-      });
+      const titleHint =
+        typeof callTitle === "string" && callTitle.trim()
+          ? callTitle.trim()
+          : `${platformLabel} — ${tpl.label}`;
 
-      const transcript = (transcribeResponse.text ?? "").trim();
-      if (!transcript) {
+      const result = await extractDocumentationFromMediaPart(
+        ai,
+        videoPart as unknown as Record<string, unknown>,
+        {
+          template: tplId,
+          platformLabel,
+          model: selectedModel,
+          titleHint,
+        }
+      );
+
+      if (!result.transcript) {
         res.status(422).json({
           error:
             "No speech or meeting dialogue could be extracted from the attached video URL.",
@@ -623,21 +1188,9 @@ async function startServer() {
         return;
       }
 
-      const titleHint =
-        typeof callTitle === "string" && callTitle.trim()
-          ? callTitle.trim()
-          : `${platformLabel} — ${tpl.label}`;
-
-      const minutes = await generateMinutesWithGemini(
-        transcript,
-        tplId,
-        selectedModel,
-        titleHint
-      );
-
       res.json({
-        transcript,
-        minutes,
+        transcript: result.transcript,
+        minutes: result.minutes,
         videoUrl: rawUrl,
       });
     } catch (err) {
@@ -748,10 +1301,17 @@ async function startServer() {
     }
   });
 
+  const httpServer = http.createServer(app);
+  httpServer.requestTimeout = 300_000;
+  httpServer.headersTimeout = 60_000;
+
   if (process.env.NODE_ENV !== "production") {
     const { createServer } = await import("vite");
     const vite = await createServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: { server: httpServer },
+      },
       appType: "spa",
     });
     app.use(vite.middlewares);
@@ -769,7 +1329,7 @@ async function startServer() {
   }
 
   const port = Number(process.env.PORT) || 3000;
-  app.listen(port, "0.0.0.0", () => {
+  httpServer.listen(port, "0.0.0.0", () => {
     console.log(`KaryaSync server running on http://0.0.0.0:${port}`);
   });
 }

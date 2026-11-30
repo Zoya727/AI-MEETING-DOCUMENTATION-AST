@@ -73,8 +73,8 @@ export default function App() {
             <div>
               <p className="tag">
                 <b>
-                  Turn Zoom and Google Meet videos or raw notes into decisions,
-                  owners and due dates in seconds.
+                  Turn Zoom, Google Meet, WhatsApp videos, live webpage sessions
+                  or raw notes into decisions, owners and due dates in seconds.
                 </b>{" "}
                 Every item links back to the line it came from.
               </p>
@@ -156,10 +156,10 @@ export default function App() {
           </div>
           <div className="cta cta-workflow">
             <a className="btn" href="#app">
-              Attach Zoom / Meet video
+              Attach or record video
             </a>
             <span className="note note-inline">
-              Supports .mp4, .webm, .mov, .mkv, audio files, and live call recording.
+              Supports Zoom, Meet, WhatsApp videos, PDF, DOC/DOCX, PPTX, XLSX, TXT, and live webpage capture.
             </span>
           </div>
         </div>

@@ -5,6 +5,12 @@ import type {
   MeetingMinutes,
   TemplateId,
 } from "../types";
+import {
+  ALL_SUPPORTED_ACCEPT,
+  MEDIA_EXT_RE,
+  parseApiResponse,
+  uploadMediaAndProcess,
+} from "../utils/api";
 import { TPL } from "../utils/meetingEngine";
 
 export interface ZoomLocalFileItem {
@@ -36,8 +42,6 @@ interface CallRecorderProps {
 
 type RecState = "idle" | "recording" | "paused" | "processing";
 type CaptureTarget = "webpage" | "call" | "mic";
-
-const MEDIA_EXT_RE = /\.(mp4|mov|webm|mkv|avi|m4v|m4a|mp3|wav|ogg)$/i;
 
 function formatDuration(sec: number): string {
   const m = Math.floor(sec / 60);
@@ -149,6 +153,7 @@ export const CallRecorder: React.FC<CallRecorderProps> = ({
   const [whoEdited, setWhoEdited] = useState(false);
   const [activeSourceLabel, setActiveSourceLabel] = useState("");
   const [hasRecordedVideo, setHasRecordedVideo] = useState(false);
+  const [showPreview, setShowPreview] = useState(false);
   const [noticeCopied, setNoticeCopied] = useState(false);
 
   // Zoom Local Folder Access state
@@ -163,6 +168,7 @@ export const CallRecorder: React.FC<CallRecorderProps> = ({
   const rafRef = useRef<number | null>(null);
   const timerRef = useRef<number | null>(null);
   const mimeRef = useRef<string>("audio/webm");
+  const discardedRef = useRef<boolean>(false);
   const folderFallbackRef = useRef<HTMLInputElement | null>(null);
 
   const whoRecordedRef = useRef(whoRecorded);
@@ -202,13 +208,14 @@ export const CallRecorder: React.FC<CallRecorderProps> = ({
 
   useEffect(() => {
     if (
+      showPreview &&
       (recState === "recording" || recState === "paused") &&
       previewVideoRef.current &&
       previewStreamRef.current
     ) {
       previewVideoRef.current.srcObject = previewStreamRef.current;
     }
-  }, [recState, hasRecordedVideo]);
+  }, [recState, hasRecordedVideo, showPreview]);
 
   useEffect(() => {
     if (recState === "recording" || recState === "paused") {
@@ -309,33 +316,31 @@ export const CallRecorder: React.FC<CallRecorderProps> = ({
     );
 
     try {
-      let data: { transcript: string; minutes: MeetingMinutes; error?: string };
+      let transcript = "";
+      let minutes: MeetingMinutes | undefined;
 
       if (containsVideo) {
-        const formData = new FormData();
         const ext = mimeType.includes("mp4") ? "mp4" : "webm";
         const fileName = `${usedPlatform}-live-recording.${ext}`;
-        formData.append("media", new File([blob], fileName, { type: mimeType }));
-        formData.append("template", template);
-        formData.append("platform", usedPlatform);
-        formData.append("meetingLink", meetingLink.trim());
-        formData.append(
-          "callTitle",
-          callTitle.trim() ||
-            sourceLabel ||
-            `${platformDisplayName(usedPlatform)} Recording`
+        const videoFile = new File([blob], fileName, { type: mimeType });
+        const data = await uploadMediaAndProcess(
+          videoFile,
+          fileName,
+          {
+            template,
+            platform: usedPlatform,
+            meetingLink: meetingLink.trim(),
+            callTitle:
+              callTitle.trim() ||
+              sourceLabel ||
+              `${platformDisplayName(usedPlatform)} Recording`,
+            recordedParticipants,
+            sourceLabel,
+          },
+          (msg) => onStatus(msg)
         );
-        formData.append("recordedParticipants", recordedParticipants);
-        formData.append("sourceLabel", sourceLabel);
-
-        const res = await fetch("/api/gemini/process-video", {
-          method: "POST",
-          body: formData,
-        });
-        data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.error || `Request failed (HTTP ${res.status}).`);
-        }
+        transcript = data.transcript || "";
+        minutes = data.minutes;
       } else {
         const audioBase64 = await blobToBase64(blob);
         const res = await fetch("/api/gemini/record-summarize", {
@@ -351,13 +356,23 @@ export const CallRecorder: React.FC<CallRecorderProps> = ({
             sourceLabel,
           }),
         });
-        data = await res.json();
-        if (!res.ok) {
+        const data = await parseApiResponse<{
+          transcript?: string;
+          minutes?: MeetingMinutes;
+          error?: string;
+        }>(res);
+        if (!res.ok || !data.minutes) {
           throw new Error(data.error || `Request failed (HTTP ${res.status}).`);
         }
+        transcript = data.transcript || "";
+        minutes = data.minutes;
       }
 
-      onTranscribedAndSummarized(data.transcript, data.minutes, usedPlatform, {
+      if (!minutes) {
+        throw new Error("Could not extract structured minutes from the recording.");
+      }
+
+      onTranscribedAndSummarized(transcript, minutes, usedPlatform, {
         recordedParticipants,
         sourceLabel,
       });
@@ -380,6 +395,8 @@ export const CallRecorder: React.FC<CallRecorderProps> = ({
     setError("");
     setWarning("");
     setNoticeCopied(false);
+    discardedRef.current = false;
+    setShowPreview(target === "call");
 
     if (!navigator.mediaDevices || typeof MediaRecorder === "undefined") {
       setError("Live recording is not supported in this browser.");
@@ -601,7 +618,19 @@ export const CallRecorder: React.FC<CallRecorderProps> = ({
         const blob = new Blob(chunksRef.current, { type: mimeRef.current });
         const finalParticipants = whoRecordedRef.current;
         const finalSource = activeSourceLabelRef.current;
+        const wasDiscarded = discardedRef.current;
+        discardedRef.current = false;
         cleanupStreams();
+        setHasRecordedVideo(false);
+        setShowPreview(false);
+
+        if (wasDiscarded) {
+          setRecState("idle");
+          setElapsed(0);
+          setWarning("");
+          onStatus("Live recording discarded. Ready for a fresh capture.");
+          return;
+        }
         if (blob.size < 1024) {
           setError(
             "Recording was empty. Please share tab audio or speak into your mic and try again."
@@ -683,8 +712,48 @@ export const CallRecorder: React.FC<CallRecorderProps> = ({
   const stopAndSummarize = () => {
     const rec = recorderRef.current;
     if (rec && rec.state !== "inactive") {
+      try {
+        rec.requestData();
+      } catch {
+        // Ignore if requestData unsupported in current state
+      }
       rec.stop();
     }
+  };
+
+  const discardRecording = () => {
+    discardedRef.current = true;
+    const rec = recorderRef.current;
+    if (rec && rec.state !== "inactive") {
+      rec.stop();
+    } else {
+      cleanupStreams();
+      setHasRecordedVideo(false);
+      setShowPreview(false);
+      setRecState("idle");
+      setElapsed(0);
+      onStatus("Live recording discarded. Ready.");
+    }
+  };
+
+  const refreshRecorder = () => {
+    setError("");
+    setWarning("");
+    setNoticeCopied(false);
+    setWhoEdited(false);
+    setWhoRecorded(defaultParticipantsLabel(platform, includeMic));
+    setActiveSourceLabel(
+      platform === "website" ? document.title || "This Webpage" : ""
+    );
+    if (recState === "recording" || recState === "paused") {
+      discardRecording();
+      return;
+    }
+    cleanupStreams();
+    setHasRecordedVideo(false);
+    setShowPreview(false);
+    setElapsed(0);
+    onStatus("Live webpage recorder refreshed and ready.");
   };
 
   const handleCopyNotice = () => {
@@ -723,7 +792,15 @@ export const CallRecorder: React.FC<CallRecorderProps> = ({
         ) : recState === "paused" ? (
           <span className="rec-timer">PAUSED {formatDuration(elapsed)}</span>
         ) : (
-          <span className="rec-badge">{TPL[template].label}</span>
+          <button
+            type="button"
+            className="btn g btn-xs"
+            disabled={busy}
+            onClick={refreshRecorder}
+            title="Refresh live capture state and permissions"
+          >
+            Refresh
+          </button>
         )}
       </div>
 
@@ -763,7 +840,7 @@ export const CallRecorder: React.FC<CallRecorderProps> = ({
           <p>
             <b>Being recorded:</b> {whoRecorded}
           </p>
-          {hasRecordedVideo && (
+          {hasRecordedVideo && showPreview && (
             <video
               ref={previewVideoRef}
               className="rec-preview"
@@ -778,13 +855,24 @@ export const CallRecorder: React.FC<CallRecorderProps> = ({
             max={100}
             value={recState === "paused" ? 0 : Math.max(4, level)}
           />
-          <button
-            type="button"
-            className="btn g btn-xs btn-block mt-6"
-            onClick={handleCopyNotice}
-          >
-            {noticeCopied ? "Notice copied for chat" : "Copy notice to inform participants"}
-          </button>
+          <div className="row mt-6">
+            <button
+              type="button"
+              className="btn g btn-xs flex-1"
+              onClick={handleCopyNotice}
+            >
+              {noticeCopied ? "Notice copied" : "Copy notice"}
+            </button>
+            {hasRecordedVideo && (
+              <button
+                type="button"
+                className="btn g btn-xs"
+                onClick={() => setShowPreview((v) => !v)}
+              >
+                {showPreview ? "Hide video" : "Show video"}
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -944,10 +1032,10 @@ export const CallRecorder: React.FC<CallRecorderProps> = ({
           <label
             className={`btn g btn-sm btn-block mt-6${isProcessingExternal ? " disabled" : ""}`}
           >
-            {isProcessingExternal ? "Processing video..." : "Attach video file"}
+            {isProcessingExternal ? "Processing file..." : "Attach video or doc"}
             <input
               type="file"
-              accept="video/*,.mp4,.webm,.mov,.mkv,.avi,audio/*,.mp3,.wav,.m4a,.ogg"
+              accept={ALL_SUPPORTED_ACCEPT}
               hidden
               disabled={busy}
               onChange={handleVideoPick}
@@ -967,6 +1055,14 @@ export const CallRecorder: React.FC<CallRecorderProps> = ({
           </button>
           <button
             type="button"
+            className="btn g btn-sm"
+            onClick={discardRecording}
+            title="Discard this capture and start fresh"
+          >
+            Discard
+          </button>
+          <button
+            type="button"
             className="btn btn-sm flex-1"
             onClick={stopAndSummarize}
           >
@@ -975,11 +1071,16 @@ export const CallRecorder: React.FC<CallRecorderProps> = ({
         </div>
       )}
 
-      {recState === "processing" && (
-        <p className="note mt-6">
-          Gemini AI is transcribing the recording ({whoRecorded}) and generating{" "}
-          {TPL[template].label} minutes...
-        </p>
+      {(recState === "processing" || isProcessingExternal) && (
+        <div className="rec-notice mt-6" role="status" aria-live="polite">
+          <div className="rec-notice-head">
+            <span>AI WORKFLOW RUNNING</span>
+          </div>
+          <p>
+            Gemini AI is analyzing your attached file and generating{" "}
+            {TPL[template].label} documentation automatically...
+          </p>
+        </div>
       )}
 
       {warning && <p className="rec-warn">{warning}</p>}
